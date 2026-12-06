@@ -3,6 +3,7 @@ package com.snupai.tripbook;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import android.content.Context;
@@ -174,11 +175,78 @@ public final class TripRepositoryInstrumentedTest {
         assertEquals(1234.5, trip.startOdometer, 0.001);
     }
 
+    @Test
+    public void jitterWithinAccuracyDoesNotAddDistance() {
+        TripRecord trip = repository.startTrip(false);
+        repository.addPoint(trip.id, location(40.0, -74.0, 1_000, 30f));
+        repository.addPoint(trip.id, location(40.00018, -74.0, 2_000, 30f));
+        repository.addPoint(trip.id, location(39.99985, -74.0, 3_000, 30f));
+
+        TripRecord updated = repository.getTrip(trip.id);
+
+        assertNotNull(updated);
+        assertEquals(0.0, updated.distanceMeters, 0.001);
+    }
+
+    @Test
+    public void slowMovementStillAccumulatesFromAnchor() {
+        TripRecord trip = repository.startTrip(false);
+        repository.addPoint(trip.id, location(40.0, -74.0, 1_000, 25f));
+        repository.addPoint(trip.id, location(40.000135, -74.0, 2_000, 25f));
+        repository.addPoint(trip.id, location(40.00027, -74.0, 3_000, 25f));
+
+        TripRecord updated = repository.getTrip(trip.id);
+
+        assertNotNull(updated);
+        assertEquals(30.0, updated.distanceMeters, 1.0);
+    }
+
+    @Test
+    public void shortAutoTripIsDiscardedOnFinish() {
+        TripRecord trip = repository.startTrip(true, AutoStartSource.MOTION);
+        repository.addPoint(trip.id, location(40.0, -74.0, 1_000));
+        repository.addPoint(trip.id, location(40.0005, -74.0, 2_000));
+
+        TripRecord finished = repository.finishActiveTrip(true, AutoStartSource.MOTION);
+
+        assertNull(finished);
+        assertNull(repository.getTrip(trip.id));
+        assertNull(repository.getActiveTrip());
+    }
+
+    @Test
+    public void realAutoTripIsKeptOnFinish() {
+        TripRecord trip = repository.startTrip(true, AutoStartSource.MOTION);
+        repository.addPoint(trip.id, location(40.0, -74.0, 1_000));
+        repository.addPoint(trip.id, location(40.005, -74.0, 2_000));
+
+        TripRecord finished = repository.finishActiveTrip(true, AutoStartSource.MOTION);
+
+        assertNotNull(finished);
+        assertFalse(finished.active);
+        assertEquals(556.0, finished.distanceMeters, 5.0);
+    }
+
+    @Test
+    public void shortManualTripIsKept() {
+        TripRecord trip = repository.startTrip(false);
+
+        TripRecord finished = repository.finishActiveTrip(false);
+
+        assertNotNull(finished);
+        assertEquals(trip.id, finished.id);
+        assertFalse(finished.active);
+    }
+
     private Location location(double lat, double lng, long offsetMs) {
+        return location(lat, lng, offsetMs, 10f);
+    }
+
+    private Location location(double lat, double lng, long offsetMs, float accuracy) {
         Location location = new Location("test");
         location.setLatitude(lat);
         location.setLongitude(lng);
-        location.setAccuracy(10f);
+        location.setAccuracy(accuracy);
         location.setTime(System.currentTimeMillis() + offsetMs);
         return location;
     }

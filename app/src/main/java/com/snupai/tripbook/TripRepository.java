@@ -16,6 +16,8 @@ final class TripRepository extends SQLiteOpenHelper {
     private static final double MIN_SEGMENT_METERS = 5.0;
     private static final double MAX_SEGMENT_METERS = 2_000.0;
     private static final float MAX_ACCEPTED_ACCURACY_METERS = 120f;
+    private static final double MAX_JITTER_THRESHOLD_METERS = 60.0;
+    private static final double MIN_AUTO_TRIP_METERS = 300.0;
     private static final long MAX_POINT_AGE_MS = 24 * 60 * 60 * 1000L;
     private static final long MAX_POINT_FUTURE_MS = 5 * 60 * 1000L;
 
@@ -142,7 +144,14 @@ final class TripRepository extends SQLiteOpenHelper {
             if (previous != null) {
                 segment = GeoMath.distanceMeters(previous[0], previous[1],
                         location.getLatitude(), location.getLongitude());
-                if (segment < MIN_SEGMENT_METERS || segment > MAX_SEGMENT_METERS) {
+                double currentAccuracy = location.hasAccuracy() ? location.getAccuracy() : Double.NaN;
+                if (segment < jitterThreshold(previous[2], currentAccuracy)) {
+                    // Within the fixes' uncertainty: treat as standing still. Skip the point so the
+                    // next fix is measured from this anchor and slow real movement still adds up.
+                    db.setTransactionSuccessful();
+                    return;
+                }
+                if (segment > MAX_SEGMENT_METERS) {
                     segment = 0;
                 }
             }
@@ -193,6 +202,12 @@ final class TripRepository extends SQLiteOpenHelper {
         }
         if (requiredSource != null && !requiredSource.equals(trip.autoStartSource)) {
             return trip;
+        }
+
+        if (trip.autoStarted && trip.distanceMeters < MIN_AUTO_TRIP_METERS) {
+            // Auto-started trips that never really moved are GPS noise, not drives.
+            deleteTrip(trip.id);
+            return null;
         }
 
         String placeCategory = matchingCategory(trip);
@@ -628,13 +643,25 @@ final class TripRepository extends SQLiteOpenHelper {
 
     private double[] lastPoint(SQLiteDatabase db, long tripId) {
         try (Cursor cursor = db.rawQuery(
-                "SELECT lat, lng FROM points WHERE trip_id = ? ORDER BY recorded_at DESC LIMIT 1",
+                "SELECT lat, lng, accuracy FROM points WHERE trip_id = ? ORDER BY recorded_at DESC LIMIT 1",
                 new String[]{String.valueOf(tripId)})) {
             if (!cursor.moveToFirst()) {
                 return null;
             }
-            return new double[]{cursor.getDouble(0), cursor.getDouble(1)};
+            double accuracy = cursor.isNull(2) ? Double.NaN : cursor.getDouble(2);
+            return new double[]{cursor.getDouble(0), cursor.getDouble(1), accuracy};
         }
+    }
+
+    static double jitterThreshold(double previousAccuracy, double currentAccuracy) {
+        double threshold = MIN_SEGMENT_METERS;
+        if (!Double.isNaN(previousAccuracy)) {
+            threshold = Math.max(threshold, previousAccuracy);
+        }
+        if (!Double.isNaN(currentAccuracy)) {
+            threshold = Math.max(threshold, currentAccuracy);
+        }
+        return Math.min(threshold, MAX_JITTER_THRESHOLD_METERS);
     }
 
     private String tripSelect() {
